@@ -220,5 +220,3 @@ The following are unimplemented.
 - Add reviewed servicing flows for early payoff and other loan adjustments.
 - Add hosted operational monitoring and validate worker recovery and database restoration in the target environment.
 - Extend cross-browser and assistive-technology coverage, and add repeatable load and failure testing for a hosted topology.
-
-Maintained by [Dikshita Sarma](https://github.com/dikshitasarma23).

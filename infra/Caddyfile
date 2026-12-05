@@ -1,0 +1,19 @@
+{
+	auto_https disable_redirects
+}
+
+https://localhost:8443 {
+	tls internal
+	@api path /api/v1/*
+	handle @api {
+		reverse_proxy backend:8000 {
+			header_up -Forwarded
+			header_up -X-Forwarded-Host
+			header_up X-Forwarded-Proto https
+			header_up X-Forwarded-For {http.request.remote.host}
+		}
+	}
+	handle {
+		reverse_proxy frontend:3000
+	}
+}

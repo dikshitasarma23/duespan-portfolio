@@ -1,0 +1,9 @@
+FROM mcr.microsoft.com/playwright:v1.58.2-noble
+WORKDIR /app
+RUN apt-get update -qq && apt-get install -y --no-install-recommends libnss3-tools && rm -rf /var/lib/apt/lists/*
+COPY package.json package-lock.json ./
+RUN npm ci
+COPY playwright.config.ts ./
+COPY browser browser
+ENV NODE_EXTRA_CA_CERTS=/router-data/caddy/pki/authorities/local/root.crt
+CMD ["sh", "-ec", "mkdir -p /root/.pki/nssdb && certutil -N --empty-password -d sql:/root/.pki/nssdb && certutil -A -d sql:/root/.pki/nssdb -n Duespan-Local-CA -t C,, -i /router-data/caddy/pki/authorities/local/root.crt && npm run test:browser"]

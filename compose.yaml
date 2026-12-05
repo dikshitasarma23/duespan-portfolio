@@ -1,0 +1,118 @@
+name: duespan-m1
+
+x-backend: &backend
+  image: duespan-backend-m1
+  environment: &backend-env
+    DB_HOST: db
+    DB_NAME: duespan
+    DUESPAN_SECRET_KEY: ${DUESPAN_SECRET_KEY:?Run scripts/init-local.ps1}
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: duespan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_MIGRATION_PASSWORD: ${DUESPAN_MIGRATION_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_RUNTIME_PASSWORD: ${DUESPAN_RUNTIME_PASSWORD:?Run scripts/init-local.ps1}
+    volumes:
+      - postgres:/var/lib/postgresql
+      - ./infra/db/init.sql:/docker-entrypoint-initdb.d/001-roles.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "duespan"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  rail-provision:
+    image: postgres:18
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_RAIL_PASSWORD: ${DUESPAN_RAIL_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_WORKER_PASSWORD: ${DUESPAN_WORKER_PASSWORD:?Run scripts/init-local.ps1}
+    volumes:
+      - ./infra/db/provision-m3.sql:/provision.sql:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    command: ["psql", "-h", "db", "-U", "postgres", "-d", "duespan", "-f", "/provision.sql"]
+
+  migrate:
+    <<: *backend
+    environment:
+      <<: *backend-env
+      DB_USER: duespan_migrator
+      DB_PASSWORD: ${DUESPAN_MIGRATION_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_FIXTURE_PASSWORD: ${DUESPAN_FIXTURE_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_RAIL_PASSWORD: ${DUESPAN_RAIL_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_WORKER_PASSWORD: ${DUESPAN_WORKER_PASSWORD:?Run scripts/init-local.ps1}
+    depends_on:
+      rail-provision:
+        condition: service_completed_successfully
+    command: ["sh", "-ec", "python manage.py migrate --noinput && python manage.py seed_m1 && python manage.py seed_m3"]
+
+  backend:
+    <<: *backend
+    build: ./backend
+    environment:
+      <<: *backend-env
+      DB_USER: duespan_runtime
+      DB_PASSWORD: ${DUESPAN_RUNTIME_PASSWORD:?Run scripts/init-local.ps1}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/api/v1/health', headers={'Host':'localhost'}), timeout=3).close()"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  frontend:
+    build: ./frontend
+    environment:
+      NEXT_TELEMETRY_DISABLED: "1"
+
+  worker:
+    <<: *backend
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+      DB_USER: duespan_worker
+      DB_PASSWORD: ${DUESPAN_WORKER_PASSWORD:?Run scripts/init-local.ps1}
+      DUESPAN_RAIL_PASSWORD: ${DUESPAN_RAIL_PASSWORD:?Run scripts/init-local.ps1}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    command: ["python", "manage.py", "settlement_worker"]
+
+  router:
+    image: caddy:2-alpine
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./infra/Caddyfile:/etc/caddy/Caddyfile:ro
+      - router-data:/data
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+
+  browser:
+    profiles: ["verification"]
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.browser
+    network_mode: "service:router"
+    environment:
+      DUESPAN_FIXTURE_PASSWORD: ${DUESPAN_FIXTURE_PASSWORD:?Run scripts/init-local.ps1}
+    volumes:
+      - router-data:/router-data:ro
+      - ./.local/browser:/evidence
+    depends_on:
+      router:
+        condition: service_started
+
+volumes:
+  postgres:
+  router-data:

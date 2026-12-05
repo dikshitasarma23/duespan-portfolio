@@ -1,0 +1,153 @@
+name: duespan-rehearsal
+
+x-logging: &logging
+  driver: local
+  options: {max-size: 10m, max-file: "3"}
+
+x-django: &django
+  image: ${DUESPAN_BACKEND_IMAGE:-duespan-rehearsal-backend:current}
+  build: ./backend
+  entrypoint: ["/bin/sh", "/opt/duespan/entrypoint.sh"]
+  volumes:
+    - ./infra/deployment/entrypoint.sh:/opt/duespan/entrypoint.sh:ro
+  environment: &django-env
+    DJANGO_SETTINGS_MODULE: duespan.settings_deployment
+    DUESPAN_HOST: ${DUESPAN_HOST:-localhost}
+    DB_HOST: db
+    DB_NAME: duespan
+  read_only: true
+  tmpfs: ["/tmp"]
+  security_opt: ["no-new-privileges:true"]
+  logging: *logging
+
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: duespan
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password, migration_password, runtime_password, worker_password, rail_password]
+    volumes:
+      - postgres:/var/lib/postgresql
+      - ./infra/deployment/bootstrap.sh:/docker-entrypoint-initdb.d/001-bootstrap.sh:ro
+      - ./infra/db/init.sql:/opt/duespan/init.sql:ro
+      - ./infra/db/provision-m3.sql:/opt/duespan/provision-m3.sql:ro
+    networks: [data]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "duespan"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    logging: *logging
+
+  migrate:
+    <<: *django
+    profiles: [maintenance]
+    environment:
+      <<: *django-env
+      DB_USER: duespan_migrator
+    secrets:
+      - django_key
+      - {source: migration_password, target: db_password}
+    networks: [data]
+    command: ["sh", "-ec", "python manage.py migrate --noinput && python manage.py migrate --check"]
+
+  backend:
+    <<: *django
+    environment:
+      <<: *django-env
+      DB_USER: duespan_runtime
+    secrets:
+      - django_key
+      - {source: runtime_password, target: db_password}
+    networks: [edge, data]
+    restart: unless-stopped
+    command:
+      - gunicorn
+      - django.core.wsgi:get_wsgi_application()
+      - --bind=0.0.0.0:8000
+      - --workers=2
+      - --access-logfile=-
+      - '--access-logformat=%(m)s %(s)s %(D)s %({x-request-id}o)s'
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/api/v1/health', headers={'Host': os.environ['DUESPAN_HOST'], 'X-Forwarded-Proto': 'https'}), timeout=3).close()"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker:
+    <<: *django
+    environment:
+      <<: *django-env
+      DB_USER: duespan_worker
+      DUESPAN_WORKER_HEARTBEAT: /tmp/settlement-heartbeat
+    secrets:
+      - django_key
+      - rail_password
+      - {source: worker_password, target: db_password}
+    networks: [data]
+    restart: unless-stopped
+    command: ["sh", "-ec", "rm -f /tmp/settlement-heartbeat && exec python manage.py settlement_worker"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from pathlib import Path; from time import time; assert time() - Path('/tmp/settlement-heartbeat').stat().st_mtime < 30"]
+      interval: 5s
+      timeout: 3s
+      retries: 7
+
+  frontend:
+    image: ${DUESPAN_FRONTEND_IMAGE:-duespan-rehearsal-frontend:current}
+    build: ./frontend
+    environment:
+      NEXT_TELEMETRY_DISABLED: "1"
+    networks: [edge]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/sign-in').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 4s
+      retries: 10
+    logging: *logging
+
+  router:
+    image: caddy:2-alpine
+    environment:
+      DUESPAN_HOST: ${DUESPAN_HOST:-localhost}
+      DUESPAN_TLS: ${DUESPAN_TLS:-internal}
+    volumes:
+      - ./infra/deployment/Caddyfile:/etc/caddy/Caddyfile:ro
+      - router-data:/data
+    networks: [edge]
+    restart: unless-stopped
+    logging: *logging
+
+  seed:
+    <<: *django
+    profiles: [verification]
+    environment:
+      <<: *django-env
+      DB_USER: duespan_migrator
+    secrets:
+      - django_key
+      - rail_password
+      - fixture_password
+      - {source: migration_password, target: db_password}
+    networks: [data]
+    command: ["python", "manage.py", "seed_m4", "m4-rehearsal"]
+
+secrets:
+  django_key: {file: "${DUESPAN_SECRETS_DIR:?Set a local secret directory}/django_key"}
+  postgres_password: {file: "${DUESPAN_SECRETS_DIR:?Set a local secret directory}/postgres_password"}
+  migration_password: {file: "${DUESPAN_SECRETS_DIR:?Set a local secret directory}/migration_password"}
+  runtime_password: {file: "${DUESPAN_SECRETS_DIR:?Set a local secret directory}/runtime_password"}
+  worker_password: {file: "${DUESPAN_SECRETS_DIR:?Set a local secret directory}/worker_password"}
+  rail_password: {file: "${DUESPAN_SECRETS_DIR:?Set a local secret directory}/rail_password"}
+  fixture_password: {file: "${DUESPAN_SECRETS_DIR:?Set a local secret directory}/fixture_password"}
+
+networks:
+  edge: {internal: true}
+  data: {internal: true}
+
+volumes:
+  postgres:
+  router-data:
